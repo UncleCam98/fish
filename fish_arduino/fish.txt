@@ -1,0 +1,181 @@
+// UNO R4 WiFi – Flying fish via WiFi HTTP
+// Board: Arduino UNO R4 WiFi
+// Libs : Arduino_LED_Matrix, WiFiS3
+
+#include <Arduino_LED_Matrix.h>
+#include <WiFiS3.h>
+#include "arduino_secrets.h"   // definierar SECRET_SSID och SECRET_PASS
+
+// --- WiFi ---
+char ssid[] = SECRET_SSID;
+char pass[] = SECRET_PASS;
+int status = WL_IDLE_STATUS;
+WiFiServer server(80);
+
+// --- Fish I/O pins (samma som tidigare) ---
+const uint8_t PIN_RIGHT = 2;  // "turn right" output
+const uint8_t PIN_LEFT  = 3;  // "turn left"  output
+
+ArduinoLEDMatrix matrix;
+
+// ---------- LED matrix helpers (12x8) ----------
+static inline void setPixel(uint32_t frame[3], uint8_t c, uint8_t r) {
+  if (c >= 12 || r >= 8) return;
+  uint8_t word = c / 4;                 // 0..2
+  uint8_t byteInWord = c % 4;           // 0..3
+  uint8_t bitPos = byteInWord * 8 + r;  // LSB = top row
+  frame[word] |= (1u << bitPos);
+}
+
+void matrixShowCount(uint8_t n) {
+  uint32_t frame[3] = {0, 0, 0};
+  for (uint8_t i = 0; i < n && i < 8; ++i) setPixel(frame, 0, i);
+  matrix.loadFrame(frame);
+}
+
+// ---------- Robot actions ----------
+void doRight() {
+  Serial.println(F("→ right"));
+  digitalWrite(PIN_RIGHT, HIGH); delay(1000);
+  digitalWrite(PIN_RIGHT, LOW);  delay(1000);
+}
+
+void doLeft() {
+  Serial.println(F("→ left"));
+  digitalWrite(PIN_LEFT, HIGH);  delay(1000);
+  digitalWrite(PIN_LEFT, LOW);   delay(1000);
+}
+
+void doForward() {
+  Serial.println(F("→ forward"));
+  digitalWrite(PIN_LEFT, HIGH);  delay(1000);
+  digitalWrite(PIN_LEFT, LOW);   delay(500);
+  digitalWrite(PIN_RIGHT, HIGH); delay(1000);
+  digitalWrite(PIN_RIGHT, LOW);  delay(500);
+}
+
+void doStop() {
+  Serial.println(F("→ stop/no-op"));
+  digitalWrite(PIN_LEFT, LOW);
+  digitalWrite(PIN_RIGHT, LOW);
+}
+
+// ---------- WiFi status print ----------
+void printWifiStatus() {
+  Serial.print("SSID: ");
+  Serial.println(WiFi.SSID());
+
+  IPAddress ip = WiFi.localIP();
+  Serial.print("IP Address: ");
+  Serial.println(ip);
+
+  Serial.print("Open a browser to: http://");
+  Serial.println(ip);
+}
+
+// ---------- Setup ----------
+void setup() {
+  pinMode(PIN_RIGHT, OUTPUT);
+  pinMode(PIN_LEFT,  OUTPUT);
+  digitalWrite(PIN_RIGHT, LOW);
+  digitalWrite(PIN_LEFT,  LOW);
+
+  matrix.begin();
+  matrixShowCount(1);  // 1 LED = boot
+
+  Serial.begin(115200);
+  while (!Serial) { ; }  // för USB-seriell på vissa datorer
+
+  Serial.println(F("UNO R4 WiFi – Fish HTTP controller starting…"));
+
+  // Kolla WiFi-modul
+  if (WiFi.status() == WL_NO_MODULE) {
+    Serial.println("Communication with WiFi module failed!");
+    matrixShowCount(2);   // 2 LED = fel
+    while (true) { delay(1000); }
+  }
+
+  String fv = WiFi.firmwareVersion();
+  if (fv < WIFI_FIRMWARE_LATEST_VERSION) {
+    Serial.println("Please upgrade the WiFi firmware.");
+  }
+
+  // Försök koppla upp mot WiFi
+  matrixShowCount(2);   // 2 LED = försöker connecta
+  while (status != WL_CONNECTED) {
+    Serial.print("Attempting to connect to SSID: ");
+    Serial.println(ssid);
+    status = WiFi.begin(ssid, pass);
+    delay(10000);  // vänta 10s
+  }
+
+  // När vi är uppkopplade:
+  server.begin();
+  printWifiStatus();
+  matrixShowCount(3);   // 3 LED = WiFi OK + server igång
+}
+
+// ---------- Loop: enkel HTTP-server ----------
+void loop() {
+  WiFiClient client = server.available();   // lyssna efter inkommande klienter
+  if (!client) return;
+
+  Serial.println("New client");
+  String currentLine = "";
+  bool requestHandled = false;
+
+  // liten blink i matris när vi har klient
+  matrixShowCount(4); delay(50); matrixShowCount(3);
+
+  while (client.connected()) {
+    if (client.available()) {
+      char c = client.read();
+      // skriv ut rå request om du vill debugga
+      // Serial.write(c);
+
+      if (c == '\n') {
+        // Tom rad = slut på HTTP-header → skicka svar
+        if (currentLine.length() == 0) {
+          client.println("HTTP/1.1 200 OK");
+          client.println("Content-Type: text/html");
+          client.println("Connection: close");
+          client.println();
+          client.println("<!DOCTYPE html><html><body>");
+          client.println("<h1>UNO R4 Fish Controller</h1>");
+          client.println("<p><a href=\"/F\">FORWARD</a></p>");
+          client.println("<p><a href=\"/L\">LEFT</a></p>");
+          client.println("<p><a href=\"/R\">RIGHT</a></p>");
+          client.println("<p><a href=\"/S\">STOP</a></p>");
+          client.println("</body></html>");
+          client.println();
+          break;
+        } else {
+          // ny rad, nollställ currentLine
+          currentLine = "";
+        }
+      } else if (c != '\r') {
+        currentLine += c;
+
+        // titta på första raden i requesten: "GET /X HTTP/1.1"
+        if (!requestHandled && currentLine.startsWith("GET /")) {
+          if (currentLine.startsWith("GET /F")) {
+            doForward();
+            requestHandled = true;
+          } else if (currentLine.startsWith("GET /L")) {
+            doLeft();
+            requestHandled = true;
+          } else if (currentLine.startsWith("GET /R")) {
+            doRight();
+            requestHandled = true;
+          } else if (currentLine.startsWith("GET /S")) {
+            doStop();
+            requestHandled = true;
+          }
+        }
+      }
+    }
+  }
+
+  client.stop();
+  Serial.println("Client disconnected");
+}
